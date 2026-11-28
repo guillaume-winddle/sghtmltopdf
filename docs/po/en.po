@@ -6012,12 +6012,14 @@ msgstr "`overflow-wrap`, `word-wrap`"
 
 #: src/supports/properties.md:102
 msgid ""
-"`normal`/`break-word`/`anywhere`(`anywhere`は`break-word`と同一視)。改行機会"
-"は増やさず、行頭に置いても収まらない語だけを文字単位で割る"
+"`normal`/`break-word`/`anywhere`。改行機会は増やさず、行頭に置いても収まらない"
+"語だけを文字単位で割る。`anywhere`はその割り位置を最小内容幅にも数えるので、長"
+"い語を含む表のセルが語より狭くなれる"
 msgstr ""
-"`normal`, `break-word`, and `anywhere`, the last treated as `break-word`. It "
-"adds no break opportunities; it splits between characters only for a word "
-"that would not fit even at the start of a line"
+"`normal`, `break-word`, and `anywhere`. It adds no break opportunities; it "
+"splits between characters only for a word that would not fit even at the "
+"start of a line. `anywhere` also counts those split points in the min-content "
+"width, so a table cell holding a long word can be narrower than the word"
 
 #: src/supports/properties.md:103
 msgid "`hyphens`"
