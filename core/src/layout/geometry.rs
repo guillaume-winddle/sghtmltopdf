@@ -51,6 +51,10 @@ pub struct Layout {
     pub border: EdgeSizes,
     pub margin: EdgeSizes,
     pub fragment: FragmentPosition,
+    /// The vertical offset of `position: relative` already applied to `content`. It moves the
+    /// box without moving the flow (CSS 2.1 section 9.4.3), so pagination subtracts it to find
+    /// where the box sits in the flow, and the box keeps it on any page.
+    pub relative_offset_y: f32,
 }
 
 impl Layout {

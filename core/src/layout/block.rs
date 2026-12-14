@@ -1110,6 +1110,7 @@ fn layout_box_impl(
             border,
             margin,
             fragment: FragmentPosition::Whole,
+            relative_offset_y: 0.0,
         },
         fragmentation: FragmentationHints::from(&style),
         has_visible_decoration: has_visible_decoration(&style, &border),
@@ -1125,6 +1126,7 @@ fn layout_box_impl(
         // The delta of `shift_box_y_in_place` is the amount to subtract, so
         // moving down means `-dy`.
         shift_box_y_in_place(&mut laid, -offset_y);
+        laid.layout.relative_offset_y = offset_y;
     }
     laid
 }
