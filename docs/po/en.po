@@ -10345,12 +10345,22 @@ msgid "`--run-script <js>`"
 msgstr "`--run-script <js>`"
 
 #: src/migration/wkhtmltopdf-options.md:107
-msgid "`--disable-smart-shrinking` / `--enable-smart-shrinking`"
-msgstr "`--disable-smart-shrinking`, `--enable-smart-shrinking`"
+msgid "`--enable-smart-shrinking`"
+msgstr "`--enable-smart-shrinking`"
 
 #: src/migration/wkhtmltopdf-options.md:107
-msgid "WebKit固有の縮小戦略"
-msgstr "A shrinking strategy specific to WebKit"
+msgid "ページ幅を超える内容をページに収まるよう縮小（`--streaming`とは併用不可）"
+msgstr ""
+"Shrinks content wider than the page so that it fits. Cannot be used with "
+"`--streaming`"
+
+#: src/migration/wkhtmltopdf-options.md:108
+msgid "`--disable-smart-shrinking`"
+msgstr "`--disable-smart-shrinking`"
+
+#: src/migration/wkhtmltopdf-options.md:108
+msgid "既定で縮小しないため不要"
+msgstr "Not needed: nothing is shrunk by default"
 
 #: src/migration/wkhtmltopdf-options.md:108
 msgid "`--ssl-crt-path` / `--ssl-key-password` / `--ssl-key-path`"
