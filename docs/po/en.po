@@ -9268,11 +9268,13 @@ msgstr ""
 #: src/supports/pagination.md:87
 msgid ""
 "`<thead>`の行は2ページ目以降の先頭に繰り返されます。複数行の見出しにも対応"
-"し、1ページに収まる表では複製しません"
+"し、1ページに収まる表では複製しません。見出しがページの高さ(余白を除く)の4分"
+"の1より高い場合は、Chromeと同じく繰り返しません"
 msgstr ""
 "The rows of `<thead>` are repeated at the top of every page after the first. "
 "Multi-row headers work too, and nothing is repeated for a table that fits on "
-"one page"
+"one page. As in Chrome, a header taller than a quarter of the page height "
+"(without the margins) is not repeated"
 
 #: src/supports/pagination.md:88
 msgid ""

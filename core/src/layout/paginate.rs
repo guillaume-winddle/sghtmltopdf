@@ -3130,9 +3130,9 @@ mod tests {
         assert_eq!(sections[1].get(1), Some(&TableSection::Body));
     }
 
-    /// A table with a 10px head and 30 body rows of 50px below `before`, whose first row has a
-    /// cell spanning them all. `caption` is the height of its caption.
-    fn table_with_a_spanning_cell(before: &str, caption: f32) -> Vec<Page> {
+    /// A table with a head and 30 body rows of 50px below `before`, whose first row has a cell
+    /// spanning them all. `caption` and `head` are the heights of its caption and its head.
+    fn table_with_a_spanning_cell(before: &str, caption: f32, head: u32) -> Vec<Page> {
         let cell = |h: u32| format!(r#"<td><div style="height:{h}px"></div></td>"#);
         let rows: String = (0..30)
             .map(|i| match i {
@@ -3144,7 +3144,7 @@ mod tests {
             &format!(
                 r#"{before}<table><caption><div style="height:{caption}px"></div></caption>
                 <thead><tr>{}</tr></thead><tbody>{rows}</tbody></table>"#,
-                cell(10)
+                cell(head)
             ),
             "table { border-spacing: 0; } td { padding: 0; }",
         )
@@ -3156,7 +3156,7 @@ mod tests {
         // alone (#223). With a filler the table starts on the second page, without one it
         // starts on the first.
         for (before, first) in [(r#"<div style="height:600px"></div>"#, 1), ("", 0)] {
-            let sections = table_sections_per_page(&table_with_a_spanning_cell(before, 0.0));
+            let sections = table_sections_per_page(&table_with_a_spanning_cell(before, 0.0, 10));
             assert!(sections[..first].iter().all(Vec::is_empty), "{sections:?}");
             for page in &sections[first..] {
                 assert_eq!(page[0], TableSection::Head, "{sections:?}");
@@ -3172,11 +3172,21 @@ mod tests {
     }
 
     #[test]
+    fn a_head_too_tall_to_be_repeated_is_not_left_alone_above_such_a_group_either() {
+        let sections = table_sections_per_page(&table_with_a_spanning_cell("", 0.0, 400));
+        assert_eq!(sections[0][..2], [TableSection::Head, TableSection::Body]);
+        assert!(!sections[1..]
+            .iter()
+            .flatten()
+            .any(|s| *s == TableSection::Head));
+    }
+
+    #[test]
     fn a_first_body_row_that_fits_below_the_head_of_the_next_page_still_moves_there() {
         // The caption leaves room for the head but not for the 50px cell beside the one spanning
         // all the rows, which would be cut at the bottom of the page.
         let caption = PageSettings::default().content_height() - 30.0;
-        let sections = table_sections_per_page(&table_with_a_spanning_cell("", caption));
+        let sections = table_sections_per_page(&table_with_a_spanning_cell("", caption, 10));
         assert_eq!(sections[0], [TableSection::Head]);
         assert_eq!(sections[1][..2], [TableSection::Head, TableSection::Body]);
     }
@@ -3268,7 +3278,7 @@ mod tests {
 
     #[test]
     fn a_header_taller_than_the_page_is_not_repeated() {
-        // With the headings alone filling the page not a single row could advance, so they are not repeated.
+        // The headings take more than a quarter of the page, so they are not repeated.
         let rows: String = (0..40).map(|i| format!("<tr><td>b{i}</td></tr>")).collect();
         let head: String = (0..80).map(|i| format!("<tr><td>h{i}</td></tr>")).collect();
         let html_src = format!("<table><thead>{head}</thead><tbody>{rows}</tbody></table>");

@@ -39,7 +39,8 @@ pub(super) fn place_table(
     let mut is_first_fragment = true;
 
     // The `<thead>` rows to repeat at the top of the second page onwards. They are not
-    // repeated when the headings alone fill the page (that is, when not a single row advances).
+    // repeated when the headings take more than a quarter of the page, as in Chrome: the
+    // taller they are, the less room each page would have for the rows.
     // A heading row is copied and placed on the second page onwards, so this is the one place
     // that holds a copy (there are few of them). Body rows are moved rather than copied.
     let head_rows: Vec<LaidOutTableRow> = table
@@ -73,7 +74,9 @@ pub(super) fn place_table(
     // The row placed last (its cells left out), to hand to the fragment that follows a break.
     let mut previous_row: Option<LaidOutTableRow> = None;
 
-    let repeat_head = !head_rows.is_empty() && head_height < page_height;
+    let repeat_head =
+        !head_rows.is_empty() && head_height <= page_height / 4.0 + REPEATED_HEAD_EPSILON;
+    let repeated_head_height = if repeat_head { head_height } else { 0.0 };
     // A `caption-side: top` caption goes on the first fragment.
     let caption_is_top = table.caption_side == CaptionSide::Top;
     let mut pending_caption = table.caption.as_deref().filter(|_| caption_is_top).cloned();
@@ -177,29 +180,38 @@ pub(super) fn place_table(
         // A row that is to be split (see `split_tall_row`) takes the place of the first body
         // row in the same way, also on the first page, where breaking before it would leave
         // the head alone. So does a row a break would not help (#223): one whose `rowspan`
-        // cell is taller than a page, say.
+        // cell is taller than a page, say. Neither can start below a head that fills the page.
+        // The first piece of a split row ends at the foot of the page, give or take a rounding
+        // error that grows with the document, so it always stays.
         let row_bottom_on_page = row_bottom - shift;
         let only_head = pending.iter().all(|r| r.section == TableSection::Head);
         let only_repeated_head = !is_first_fragment && only_head;
-        // Whether some cell that overflows here would fit below the head on the next page.
+        // Whether the content of the row starts on this page, below the borders and padding.
+        let starts_on_page = row
+            .cells
+            .iter()
+            .all(|cell| cell.layout.content.y - shift < page_height);
+        // Whether some cell that overflows here would fit on the next page, below the head if it
+        // is repeated there.
         let break_helps = || {
-            let next_shift = row_top - row.boundary_above.gap() - head_height;
+            let next_shift = row_top - row.boundary_above.gap() - repeated_head_height;
             row.cells.iter().any(|cell| {
                 let bottom = cell_bottom(cell) + (row_bottom - cells_bottom);
-                bottom - shift > page_height && bottom - next_shift <= page_height
+                bottom - shift > page_height + PAGE_FOOT_EPSILON
+                    && bottom - next_shift <= page_height
             })
         };
         let stays_below_first_head = is_first_fragment
             && only_head
-            && repeat_head
+            && starts_on_page
             && row.section != TableSection::Head
-            && !break_helps();
+            && (kind == RowKind::Piece || !break_helps());
         let mut carried_back = false;
         if row_bottom_on_page > page_height
             && !pending.is_empty()
             && !only_repeated_head
             && !stays_below_first_head
-            && !(may_split && only_head)
+            && !(may_split && only_head && starts_on_page)
         {
             // The rows the page should not break between go to the next page together.
             let keep = rows_to_keep_at_break(&pending, &row);
@@ -285,8 +297,7 @@ pub(super) fn place_table(
             && row_bottom - shift > page_height
             && pending.iter().all(|r| r.section == TableSection::Head)
         {
-            let head_offset = if repeat_head { head_height } else { 0.0 };
-            let pieces = split_tall_row(&mut row, shift, head_offset, page_height);
+            let pieces = split_tall_row(&mut row, shift, repeated_head_height, page_height);
             let last = pieces.len() - 1;
             for (i, piece) in pieces.into_iter().enumerate().rev() {
                 // The rows below the split row go on from where it ended.
@@ -334,6 +345,14 @@ pub(super) fn place_table(
     );
     *cursor += bottom_extra;
 }
+
+/// The tolerance (px) for floating-point error when testing whether a head takes at most a
+/// quarter of the page.
+const REPEATED_HEAD_EPSILON: f32 = 0.01;
+
+/// How far (px) a row below a head may pass the foot of the page and still count as fitting.
+/// The named page sizes are rounded to 0.1px, so 297mm is a little more than an A4 page.
+const PAGE_FOOT_EPSILON: f32 = 0.05;
 
 /// How many of the rows of a fragment stay on its page when `next` does not fit below them.
 /// The rows the page should not break between (see [`rows_avoid_break_between`]) move to the
