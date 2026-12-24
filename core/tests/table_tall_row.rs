@@ -194,6 +194,45 @@ fn a_row_taller_than_a_page_in_a_table_with_a_head_repeats_the_head() {
     }
 }
 
+#[test]
+fn a_row_below_a_head_about_as_tall_as_the_page_keeps_all_its_lines() {
+    let page = PageSettings::default().content_height();
+    // With the border of the table, the row starts below the foot of the page, and with the
+    // padding of the cell, its text does.
+    for (head, border, padding) in [
+        (page - 1.0, 0, 0),
+        (page - 0.01, 0, 0),
+        (page + 50.0, 0, 0),
+        (page - 5.0, 6, 0),
+        (page - 10.0, 0, 12),
+    ] {
+        let html_src = format!(
+            "<body style=\"margin: 0\">\
+             <table cellspacing=\"0\" cellpadding=\"0\" style=\"border-top: {border}px solid\">\
+             <thead><tr><th style=\"height: {head}px\">HEADCELL</th></tr></thead>\
+             <tbody><tr><td style=\"padding: {padding}px 0\"><div>LINE-1 x</div>\
+             <div>LINE-2 x</div></td><td></td></tr></tbody></table>"
+        );
+        let pages = paginate(&html_src, "");
+        assert_all_lines_in_order(&pages, 2);
+        assert_eq!(pages.len(), 2, "a head of {head}px");
+        let top = lines_of(&pages[1])[0].1;
+        assert_eq!(top, padding as f32, "a head of {head}px");
+    }
+}
+
+#[test]
+fn a_row_that_cannot_be_split_does_not_start_below_a_head_taller_than_the_page() {
+    let page = PageSettings::default().content_height();
+    let html_src = format!(
+        "<table><thead><tr><th style=\"height: {}px\">HEADCELL</th></tr></thead>\
+         <tbody><tr><td style=\"height: {}px; vertical-align: top\">LINE-1 x</td></tr></tbody></table>",
+        page + 50.0,
+        page + 100.0
+    );
+    assert_eq!(assert_all_lines_in_order(&paginate(&html_src, ""), 1), [1]);
+}
+
 /// The pages a line with exactly this text is on.
 fn pages_with(pages: &[Page], text: &str) -> Vec<usize> {
     texts_per_page(pages)
@@ -202,6 +241,47 @@ fn pages_with(pages: &[Page], text: &str) -> Vec<usize> {
         .filter(|(_, lines)| lines.iter().any(|t| t == text))
         .map(|(i, _)| i)
         .collect()
+}
+
+#[test]
+fn a_row_taller_than_a_page_starts_below_a_head_too_tall_to_be_repeated() {
+    let head = PageSettings::default().content_height() * 0.4;
+    // Below some of these offsets the first piece of the row ends just past the foot of the page.
+    for offset in [10.0, 25.2, 28.7, 32.2, 100.3, 333.3] {
+        let html_src = format!(
+            "<body style=\"margin: 0\"><div style=\"height: {offset}px\">before</div>\
+             <table><thead><tr><th style=\"height: {head}px\">HEADCELL</th></tr></thead>\
+             <tbody><tr><td>{}</td></tr></tbody></table>",
+            paragraphs(60)
+        );
+        let pages = paginate(&html_src, "");
+        let first = assert_all_lines_in_order(&pages, 60)[0];
+        assert_eq!(pages_with(&pages, "HEADCELL"), [first], "{offset}");
+    }
+}
+
+#[test]
+fn a_row_taller_than_a_page_starts_below_a_tall_head_far_down_a_document_too() {
+    // This far down, a position is only exact to 0.125px. The page is A4 with margins of 2cm.
+    let mut settings = PageSettings::default();
+    settings.margin.top = 75.59;
+    settings.margin.bottom = 75.59;
+    let html_src = format!(
+        "<body style=\"margin: 0\"><div style=\"height: 1060000px\"></div>\
+         <table><thead><tr><th style=\"height: 400px\">HEADCELL</th></tr></thead>\
+         <tbody><tr><td>{}</td></tr></tbody></table>",
+        paragraphs(60)
+    );
+    let dom = html::parse(html_src.as_bytes());
+    let styles = compute_styles(&dom, &user_agent_stylesheet(), &parse_stylesheet(""));
+    let fonts = FontCollection::new(vec![
+        Font::load(FONT_PATH).expect("should load bundled test font")
+    ]);
+    let pages = paginate_document(&dom, &styles, &fonts, &settings);
+    assert_eq!(
+        pages_with(&pages, "HEADCELL"),
+        pages_with(&pages, "LINE-1 x")
+    );
 }
 
 #[test]

@@ -286,6 +286,79 @@ fn a_table_that_fits_on_one_page_does_not_duplicate_its_header() {
     assert_eq!(per_page[0].iter().filter(|t| *t == "No").count(), 1);
 }
 
+/// A table with a head and body rows of these heights (in px) below `before`, the rows numbered
+/// from 0.
+fn table_with_heights(before: &str, head: f32, rows: &[f32]) -> String {
+    let rows: String = rows
+        .iter()
+        .enumerate()
+        .map(|(i, height)| format!("<tr><td style=\"height: {height}px\">{i}</td></tr>"))
+        .collect();
+    format!(
+        "<body style=\"margin: 0\">{before}<table cellspacing=\"0\" cellpadding=\"0\">\
+           <thead><tr><th style=\"height: {head}px\">No</th></tr></thead><tbody>{rows}</tbody>\
+         </table>"
+    )
+}
+
+#[test]
+fn a_head_is_repeated_only_up_to_a_quarter_of_the_page() {
+    let quarter = PageSettings::default().content_height() / 4.0;
+    // Below some of these offsets the height of the head comes out just above a quarter.
+    for offset in [10.0, 25.2, 28.7, 32.2] {
+        let before = format!("<div style=\"height: {offset}px\"></div>");
+        for (head, repeated) in [(quarter, true), (quarter + 1.0, false)] {
+            let per_page =
+                first_cell_texts_per_page(&table_with_heights(&before, head, &[50.0; 60]));
+            assert!(per_page.len() >= 3, "expected several pages");
+            assert_eq!(per_page[0][0], "No");
+            for rows in &per_page[1..] {
+                assert_eq!(rows[0] == "No", repeated, "{offset} {head}: {rows:?}");
+            }
+            let body = per_page.iter().flatten().filter(|t| *t != "No").count();
+            assert_eq!(body, 60, "every row is placed once");
+        }
+    }
+}
+
+#[test]
+fn a_row_that_does_not_fit_below_a_tall_head_goes_to_the_next_page() {
+    let page = PageSettings::default().content_height();
+    // The last row would not fit below the head on the next page either, if it was repeated.
+    for (head, row) in [
+        (page - 1.0, 20.0),
+        (page - 0.01, 20.0),
+        (page * 0.5, page * 0.6),
+    ] {
+        let per_page = first_cell_texts_per_page(&table_with_heights("", head, &[row]));
+        assert_eq!(per_page, [["No"], ["0"]], "a head of {head}px");
+    }
+}
+
+#[test]
+fn a_row_that_fills_the_page_below_a_tall_head_stays_there() {
+    // An A4 page is 1122.5px here, a little less than 297mm.
+    let page = PageSettings::default().content_height();
+    let per_page =
+        first_cell_texts_per_page(&table_with_heights("", page * 0.3, &[page * 0.7 + 0.02]));
+    assert_eq!(per_page, [["No", "0"]]);
+}
+
+#[test]
+fn a_closing_border_that_does_not_fit_below_the_head_takes_its_row_to_the_next_page() {
+    let page = PageSettings::default().content_height();
+    let html_src = format!(
+        "<body style=\"margin: 0\"><div style=\"height: {}px\"></div>\
+         <table cellpadding=\"0\" style=\"border-collapse: collapse\">\
+         <thead><tr><th style=\"height: 20px\">No</th></tr></thead>\
+         <tbody><tr style=\"border-bottom: 20px solid\"><td>\
+         <div style=\"height: 20px\">0</div><div style=\"height: 20px\">1</div></td></tr></tbody></table>",
+        page - 70.0
+    );
+    let per_page = first_cell_texts_per_page(&html_src);
+    assert_eq!(per_page, [vec!["No"], vec!["No", "01"]]);
+}
+
 #[test]
 fn tfoot_is_moved_to_the_end_of_the_table() {
     // HTML4 required `<tfoot>` to be written before `<tbody>`.
