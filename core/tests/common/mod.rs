@@ -1,5 +1,7 @@
 //! A reader of the PDFs this crate writes, enough to check what is on each page.
 
+#![allow(dead_code)]
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -49,6 +51,15 @@ fn after<'a>(text: &'a str, key: &str) -> Option<&'a str> {
         from += at + key.len();
     }
     None
+}
+
+/// The width and height of the rectangle (`[0 0 width height]`) at the start of `text`.
+fn rect_size(text: &str) -> (f32, f32) {
+    let numbers: Vec<f32> = text[1..text.find(']').unwrap()]
+        .split_whitespace()
+        .map(|n| n.parse().unwrap())
+        .collect();
+    (numbers[2], numbers[3])
 }
 
 /// The `name ref` pairs of the dictionary under `key`.
@@ -196,6 +207,7 @@ fn cmap(stream: &[u8]) -> HashMap<u32, String> {
 /// What a page and the forms it draws put on paper.
 #[derive(Default)]
 struct Drawn {
+    images: Vec<u32>,
     text: String,
     fonts: Vec<String>,
     forms: Vec<Vec<u8>>,
@@ -278,12 +290,40 @@ impl Pdf {
     /// In pt.
     pub fn page_size(&self, page: usize) -> (f32, f32) {
         let text = self.text(self.pages[page]);
-        let box_ = after(&text, "/MediaBox").expect("a media box");
-        let numbers: Vec<f32> = box_[1..box_.find(']').unwrap()]
-            .split_whitespace()
-            .map(|n| n.parse().unwrap())
+        rect_size(after(&text, "/MediaBox").expect("a media box"))
+    }
+
+    /// The scale the page's content starts with, from CSS px to pt.
+    pub fn page_scale(&self, page: usize) -> f32 {
+        let text = self.text(self.pages[page]);
+        let content = self.stream(refs(after(&text, "/Contents").expect("page contents"))[0]);
+        let content = latin1(&content);
+        content.split_whitespace().next().unwrap().parse().unwrap()
+    }
+
+    /// The width and height of the `/BBox` of the only form of the page, in its own units.
+    pub fn form_size(&self, page: usize) -> (f32, f32) {
+        let text = self.text(self.pages[page]);
+        let forms: Vec<String> = named_refs(&text, "/XObject")
+            .into_values()
+            .map(|number| self.text(number))
+            .filter(|text| text.contains("/Subtype /Form"))
             .collect();
-        (numbers[2], numbers[3])
+        assert_eq!(forms.len(), 1, "the forms of the page");
+        rect_size(after(&forms[0], "/BBox").expect("a bounding box"))
+    }
+
+    /// The `/Rect` of each link of the page.
+    pub fn link_rects(&self, page: usize) -> Vec<String> {
+        let text = self.text(self.pages[page]);
+        refs(after(&text, "/Annots").unwrap_or_default())
+            .into_iter()
+            .map(|link| {
+                let text = self.text(link);
+                let rect = after(&text, "/Rect").expect("a rectangle");
+                rect[..=rect.find(']').unwrap()].to_owned()
+            })
+            .collect()
     }
 
     fn base_font(&self, font: u32) -> String {
@@ -324,10 +364,15 @@ impl Pdf {
                         "Do" => {
                             let number = xobjects[&name];
                             let text = self.text(number);
+                            if text.contains("/Subtype /Image") {
+                                drawn.images.push(number);
+                            }
                             if text.contains("/Subtype /Form") {
                                 let content = self.stream(number);
                                 drawn.forms.push(content.clone());
-                                self.draw(&content, &text, drawn);
+                                // A form is itself an `/XObject`.
+                                let resources = after(&text, "/Resources").unwrap_or_default();
+                                self.draw(&content, resources, drawn);
                             }
                         }
                         _ => {}
@@ -362,9 +407,27 @@ impl Pdf {
         fonts
     }
 
+    /// The object numbers of the image XObjects the page draws.
+    pub fn page_images(&self, page: usize) -> Vec<u32> {
+        self.drawn(page).images
+    }
+
     /// The content of the form XObjects the page draws, such as its SVG images.
     pub fn page_forms(&self, page: usize) -> Vec<Vec<u8>> {
         self.drawn(page).forms
+    }
+
+    /// For each opacity group of the PDF, how many XObjects its form lists.
+    pub fn forms_listed_by_opacity_groups(&self) -> Vec<usize> {
+        let mut listed: Vec<usize> = self
+            .objects
+            .keys()
+            .map(|&n| self.text(n))
+            .filter(|text| text.contains("/S /Transparency"))
+            .map(|text| named_refs(after(&text, "/Resources").unwrap(), "/XObject").len())
+            .collect();
+        listed.sort();
+        listed
     }
 
     /// The names of the embedded fonts, once for each time one is embedded.

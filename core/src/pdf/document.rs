@@ -825,7 +825,8 @@ pub(super) fn write_document_info(
 }
 
 /// The shared logic assembling a page's `/Resources` dictionary, and the `/Resources`
-/// dictionary of each opacity group Form XObject (which has the same contents as the page's).
+/// dictionary of each opacity group Form XObject (which has the same contents as the page's,
+/// but only the forms of its own document).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_resources(
     mut resources: pdf_writer::writers::Resources<'_>,
@@ -5231,27 +5232,53 @@ pub struct PageOverlay {
     pub styles: HashMap<NodeId, Rc<ComputedStyle>>,
     /// The drawing settings relative to the margin area.
     pub settings: PageSettings,
-    /// The clip rectangle trimming any overflow (CSS px, origin at the page's top left): the
-    /// top margin for a header, everything below the top margin for a footer.
+    /// The clip rectangle trimming any overflow (CSS px of `settings`, origin at the page's top
+    /// left): the top margin for a header, everything below the top margin for a footer.
     pub clip: Rect,
 }
 
-/// Draw a [`PageOverlay`] into the page's content stream.
+/// Scale what is laid out on the page `settings` to the page `page_settings` it is drawn on: the
+/// same paper, whose CSS px have another size when smart shrinking has made one of them larger.
+fn scale_to_page(
+    content: &mut RenderTarget<'_>,
+    settings: &PageSettings,
+    page_settings: &PageSettings,
+) {
+    if settings.size.width != page_settings.size.width {
+        let scale = page_settings.size.width / settings.size.width;
+        content.transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+    }
+}
+
+/// Draw a [`PageOverlay`] into the content stream of the page `page_settings`.
+///
+/// Returns the Form XObjects of its opacity groups, for the caller to write out. Their Refs are
+/// allocated here, for this overlay alone: the header and the footer are documents of their
+/// own, so the same `NodeId` can be an element of each.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_page_overlay(
     content: &mut RenderTarget<'_>,
     overlay: &PageOverlay,
+    page_settings: &PageSettings,
     fonts: &FontCollection,
     text_fonts: &TextFonts<'_>,
     alpha_gs_names: &[String],
     image_ids: &HashMap<usize, ImageIds>,
-) {
+    alloc: &mut RefAllocator,
+) -> Vec<(Ref, Vec<u8>)> {
     if overlay.boxes.is_empty() {
-        return;
+        return Vec::new();
     }
-    let empty_form_ids: HashMap<NodeId, Ref> = HashMap::new();
+    let mut opacity_nodes = Vec::new();
+    for b in &overlay.boxes {
+        collect_opacity_uses(b, &overlay.styles, &mut opacity_nodes);
+    }
+    let opacity_form_ids: HashMap<NodeId, Ref> =
+        opacity_nodes.iter().map(|&n| (n, alloc.next())).collect();
     let mut pending_forms: Vec<(Ref, Vec<u8>)> = Vec::new();
 
     content.save_state();
+    scale_to_page(content, &overlay.settings, page_settings);
     // Clip to `overlay.clip` (the margin is never grown automatically): a header to the top
     // margin, a footer to everything below the top margin, so what a footer pulls up above
     // the bottom margin draws over the content area (see `overlay_area` in `engine.rs`).
@@ -5271,20 +5298,23 @@ pub(super) fn render_page_overlay(
             image_ids,
             &overlay.background_images,
             alpha_gs_names,
-            &empty_form_ids,
+            &opacity_form_ids,
             &mut pending_forms,
         );
     }
     content.restore_state();
+    pending_forms
 }
 
-/// Draw the rule for `--header-line`/`--footer-line`.
+/// Draw the rule for `--header-line`/`--footer-line` into the content stream of the page
+/// `page_settings`.
 ///
 /// A margin box supports no decoration (no borders), so it is drawn directly as a horizontal
 /// line when the page is drawn. The positions are the top (header) and bottom (footer) of the content area.
 pub(super) fn render_header_footer_rules(
     content: &mut RenderTarget<'_>,
     settings: &PageSettings,
+    page_settings: &PageSettings,
     header_line: bool,
     footer_line: bool,
 ) {
@@ -5295,6 +5325,7 @@ pub(super) fn render_header_footer_rules(
     let x1 = settings.size.width - settings.margin.right;
 
     content.save_state();
+    scale_to_page(content, settings, page_settings);
     content.set_stroke_rgb(0.0, 0.0, 0.0);
     content.set_line_width(1.0);
     if header_line {
@@ -5357,12 +5388,14 @@ fn shape_margin_boxes_for_page(
         .collect()
 }
 
-/// Draw the settled result of `shape_margin_boxes_for_page` into the content stream for real
-/// (placing the origin according to the alignment and then reusing `render_line`).
+/// Draw the settled result of `shape_margin_boxes_for_page` into the content stream of the page
+/// `page_settings` for real (placing the origin according to the alignment and then reusing
+/// `render_line`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_margin_boxes(
     content: &mut RenderTarget<'_>,
     settings: &PageSettings,
+    page_settings: &PageSettings,
     fonts: &FontCollection,
     page_rules: &[PageRule],
     page_number: usize,
@@ -5389,7 +5422,15 @@ pub(super) fn render_margin_boxes(
             VAlign::Middle => shaped.rect.y + (shaped.rect.height - line.rect.height) / 2.0,
             VAlign::Bottom => shaped.rect.y + shaped.rect.height - line.rect.height,
         };
+        let scaled = settings.size.width != page_settings.size.width;
+        if scaled {
+            content.save_state();
+            scale_to_page(content, settings, page_settings);
+        }
         render_line(content, &line, fonts, settings, text_fonts, &[]);
+        if scaled {
+            content.restore_state();
+        }
     }
 }
 

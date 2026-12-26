@@ -206,18 +206,58 @@ fn ids_with_characters_outside_ascii_name_their_own_documents_destinations() {
 }
 
 #[test]
-fn smart_shrinking_is_refused_for_a_second_document() {
-    // A PDF has one scale, and smart shrinking gives each document its own.
-    let with_smart_shrinking = || {
+fn smart_shrinking_shrinks_each_document_on_its_own() {
+    let wide = "<div style='width: 200%'><a href='#t'>wide</a></div><p id='t'>t</p>";
+    let fits = "<div><a href='#t'>fits</a></div><p id='t'>t</p>";
+    let shrunk = || {
         let mut options = options(Mode::Batch);
         options.smart_shrinking = true;
         options
     };
-    let documents = [doc("<p>a</p>"), doc("<p>b</p>")];
-    let error = try_convert(with_smart_shrinking(), &documents).unwrap_err();
-    assert!(error.contains("smart shrinking"), "{error}");
-    // One document is what it was.
-    assert!(try_convert(with_smart_shrinking(), &documents[..1]).is_ok());
+    for documents in [[wide, fits], [fits, wide]] {
+        let pdf = convert(shrunk(), &documents.map(doc));
+        for (page, html) in documents.into_iter().enumerate() {
+            let alone = convert(shrunk(), &[doc(html)]);
+            assert_eq!(pdf.page_scale(page), alone.page_scale(0), "{html}");
+            assert_eq!(pdf.page_size(page), alone.page_size(0), "{html}");
+            assert_eq!(pdf.link_rects(page), alone.link_rects(0), "{html}");
+        }
+        assert_ne!(pdf.page_scale(0), pdf.page_scale(1));
+    }
+}
+
+#[test]
+fn a_shared_footer_and_margin_boxes_keep_their_size_on_the_pages_of_a_shrunk_document() {
+    // They wait for the total, so they are drawn at the end, in a form.
+    let mut options = options(Mode::Batch);
+    options.smart_shrinking = true;
+    options.header_footer_html.footer = Some("<p>[page]/[topage]</p>".to_owned());
+    options.header_footer_html.placeholders.page_token = "[page]".to_owned();
+    options.header_footer_html.placeholders.total_pages_token = "[topage]".to_owned();
+    options.extra_page_css =
+        Some("@page { @top-center { content: \"of\" counter(pages) } }".to_owned());
+    let documents = [doc("<div style='width: 200%'>a</div>"), doc("<p>b</p>")];
+    let pdf = convert(options, &documents);
+    assert_eq!(pdf.page_texts(), ["a1/2of2", "b2/2of2"]);
+    // The first page is drawn at 1/2 of the scale and the second at 1/1.25. On both, the footer
+    // is drawn at 1/1.25 and the margin box at the scale itself.
+    let scales = |page: usize| -> Vec<String> {
+        String::from_utf8_lossy(&pdf.page_forms(page)[0])
+            .lines()
+            .filter(|line| line.ends_with(" cm"))
+            .map(str::to_owned)
+            .collect()
+    };
+    assert_eq!(scales(0), ["1.6 0 0 1.6 0 0 cm", "2 0 0 2 0 0 cm"]);
+    assert_eq!(scales(1), ["1.25 0 0 1.25 0 0 cm"]);
+    // The form covers the page, in the px of the page.
+    for page in 0..2 {
+        let (width, height) = pdf.page_size(page);
+        let scale = pdf.page_scale(page);
+        let (form_width, form_height) = pdf.form_size(page);
+        assert!((form_width * scale - width).abs() < 0.01, "{form_width}");
+        assert!((form_height * scale - height).abs() < 0.01, "{form_height}");
+    }
 }
 
 #[test]
@@ -634,5 +674,144 @@ fn a_font_face_of_the_footer_serves_every_document_after_its_own() {
             ["DejaVuSans", "DejaVuSansMono"],
             "{mode:?}"
         );
+    }
+}
+
+/// A directory holding a copy of the test image `source` as `name`.
+fn image_dir(dir: &str, name: &str, source: &str) -> Dir {
+    let dir = Dir::new(dir, &[]);
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/images")
+        .join(source);
+    std::fs::copy(source, dir.0.join(name)).unwrap();
+    dir
+}
+
+/// Two documents, each showing `i` from its own directory.
+fn two_images(mode: Mode, one: &Dir, two: &Dir) -> Pdf {
+    let html = "<img src='i'>";
+    let documents = [one, two].map(|dir| Doc {
+        html,
+        base_dir: Some(&dir.0),
+    });
+    convert(options(mode), &documents)
+}
+
+#[test]
+fn an_image_two_documents_use_is_embedded_once() {
+    // With an alpha channel, one image is two XObjects: the colour and its mask.
+    for source in [
+        "spike_opaque.png",
+        "spike_gradient.jpg",
+        "spike_gradient_alpha.png",
+    ] {
+        let one = image_dir(&format!("shared-one-{source}"), "i", source);
+        let two = image_dir(&format!("shared-two-{source}"), "i", source);
+        for mode in MODES {
+            let alone = two_images_alone(mode, &one);
+            let pdf = two_images(mode, &one, &two);
+            assert_eq!(
+                pdf.count("/Subtype /Image"),
+                alone.count("/Subtype /Image"),
+                "{mode:?} {source}"
+            );
+            assert_eq!(pdf.page_images(0).len(), 1, "{mode:?} {source}");
+            assert_eq!(pdf.page_images(0), pdf.page_images(1), "{mode:?} {source}");
+        }
+    }
+}
+
+fn two_images_alone(mode: Mode, dir: &Dir) -> Pdf {
+    let document = Doc {
+        html: "<img src='i'>",
+        base_dir: Some(&dir.0),
+    };
+    convert(options(mode), &[document])
+}
+
+#[test]
+fn different_images_of_the_same_name_stay_apart() {
+    let one = image_dir("apart-one", "i", "spike_opaque.png");
+    let two = image_dir("apart-two", "i", "spike_gray.png");
+    for mode in MODES {
+        let pdf = two_images(mode, &one, &two);
+        assert_eq!(pdf.count("/Subtype /Image"), 2, "{mode:?}");
+        assert_ne!(pdf.page_images(0), pdf.page_images(1), "{mode:?}");
+    }
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn an_svg_two_documents_use_is_embedded_once() {
+    let one = Dir::new("svg-shared-one", &[("i", &svg(20))]);
+    let two = Dir::new("svg-shared-two", &[("i", &svg(20))]);
+    for mode in MODES {
+        let alone = two_images_alone(mode, &one);
+        let pdf = two_images(mode, &one, &two);
+        assert_eq!(
+            pdf.count("/Subtype /Form"),
+            alone.count("/Subtype /Form"),
+            "{mode:?}"
+        );
+        assert_eq!(pdf.page_forms(0), pdf.page_forms(1), "{mode:?}");
+        assert_eq!(pdf.page_forms(1), alone.page_forms(0), "{mode:?}");
+    }
+}
+
+/// svg2pdf writes the resources of such an SVG in another order each time.
+#[cfg(feature = "svg")]
+#[test]
+fn an_svg_with_several_resources_is_embedded_once() {
+    let mut image = String::from("<svg xmlns='http://www.w3.org/2000/svg' width='80' height='10'>");
+    for i in 1..=4 {
+        let x = i * 10;
+        image += &format!(
+            "<linearGradient id='g{i}'><stop offset='0' stop-color='#{i}00'/>\
+             <stop offset='1' stop-color='#00{i}'/></linearGradient>\
+             <rect x='{x}' width='10' height='5' fill='url(#g{i})'/>\
+             <rect x='{x}' y='5' width='10' height='5' opacity='.{i}'/>"
+        );
+    }
+    image += "</svg>";
+    let dirs = ["one", "two", "three", "four"]
+        .map(|name| Dir::new(&format!("svg-resources-{name}"), &[("i", &image)]));
+    for mode in MODES {
+        let alone = two_images_alone(mode, &dirs[0]);
+        let documents = dirs.each_ref().map(|dir| Doc {
+            html: "<img src='i'>",
+            base_dir: Some(&dir.0),
+        });
+        let pdf = convert(options(mode), &documents);
+        assert_eq!(
+            pdf.count("/Subtype /Form"),
+            alone.count("/Subtype /Form"),
+            "{mode:?}"
+        );
+    }
+}
+
+#[cfg(feature = "svg-text")]
+#[test]
+fn an_svg_with_text_is_shared_only_between_documents_with_the_same_fonts() {
+    let fonts = font("");
+    let forms = |mode, body: &str| {
+        let [bold, mono] = ["DejaVuSans-Bold.ttf", "DejaVuSansMono.ttf"].map(|file| {
+            let face = face("x", file);
+            format!("{face}{USES_X}<svg width='200' height='40'>{body}</svg>")
+        });
+        let documents = [&bold, &bold, &mono].map(|html| Doc {
+            html,
+            base_dir: Some(&fonts),
+        });
+        let pdf = convert(options(mode), &documents);
+        assert_eq!(pdf.page_fonts(1), ["DejaVuSans-Bold"], "{mode:?}");
+        assert_eq!(pdf.page_fonts(2), ["DejaVuSansMono"], "{mode:?}");
+        pdf.count("/Subtype /Form")
+    };
+    for mode in MODES {
+        let text = "<text y='30' font-family='x' font-size='30'>text</text>";
+        assert_eq!(forms(mode, text), 2, "{mode:?}");
+        // Without text the fonts make no difference.
+        assert_eq!(forms(mode, "<rect width='9' height='9'/>"), 1, "{mode:?}");
     }
 }

@@ -14,6 +14,7 @@
 //! so a single final xref suffices even for non-seekable sinks.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::RandomState;
 use std::rc::{Rc, Weak};
 
 use pdf_writer::types::TabOrder;
@@ -37,7 +38,9 @@ use super::document::{
 };
 use super::file_id::{id_entry, FileIdHasher};
 use super::font::{embed_font_streaming_chunks, FontUsage, StreamCompressor};
-use super::img::{embed_image_streaming_chunks, ids_for_image, ImageIds, PreparedImage};
+use super::img::{
+    embed_image_streaming_chunks, ids_for_image, image_key, ImageIds, ImageKey, PreparedImage,
+};
 use super::options::PdfOutputOptions;
 use super::outline::{collect_bookmark_positions, write_outline, Bookmark, OutlineEntry};
 use super::tagging::{strip_empty_artifacts, Bounds, TagRole, Tagger};
@@ -59,6 +62,13 @@ pub(crate) struct DocumentSetup {
     /// The page size and margins: `--page-size` and the margin options, with the `size` and
     /// `margin` of the document's own `@page` rules applied over them.
     pub(crate) settings: PageSettings,
+    /// The same page before smart shrinking, which lays the document out on a larger one. What
+    /// is in the margins is laid out from it: margin boxes and the header and footer lines are
+    /// not shrunk, and the header and footer HTML is shrunk on its own.
+    pub(crate) unshrunk: PageSettings,
+    /// The CSS px to PDF pt factor of `settings`: that of [`PdfOutputOptions::scale`], smaller
+    /// when the document is shrunk.
+    pub(crate) scale: f32,
     /// The `@page` rules, for drawing the margin boxes.
     pub(crate) page_rules: Vec<PageRule>,
     /// The `<base href>` the document's relative links resolve against, or the one given
@@ -66,6 +76,13 @@ pub(crate) struct DocumentSetup {
     pub(crate) base_href: Option<String>,
     /// The fonts the document can use, for drawing its margin boxes, header and footer.
     pub(crate) fonts: FontView,
+}
+
+impl DocumentSetup {
+    /// As [`PdfOutputOptions::to_pt`], for the pages of this document.
+    fn to_pt(&self, px: f32) -> f32 {
+        px * self.scale
+    }
 }
 
 /// The decorations of one page drawn at the end of the PDF, through a form the page refers
@@ -85,6 +102,8 @@ struct DeferredLink {
     id: Ref,
     area: LinkArea,
     scope: DestinationScope,
+    /// The scale of the document the link is in.
+    scale: f32,
     struct_parent: Option<i32>,
 }
 
@@ -123,6 +142,13 @@ pub struct StreamingPdfWriter<S: Sink> {
     /// SVG used many times warns only once (a raster image fails at the decode stage and
     /// never reaches here).
     failed_svg_ids: HashMap<usize, Weak<PreparedImage>>,
+    /// The images the documents before the current one wrote, by content: each document
+    /// decodes its own copy, and one is enough in the PDF (#173).
+    earlier_images: HashMap<ImageKey, Ref>,
+    /// The images written for the current document. It does not look among its own, so
+    /// that a PDF of one document is written as it always was.
+    document_images: Vec<(ImageKey, Ref)>,
+    image_hasher: RandomState,
     /// The ExtGStates for semi-transparent drawing of `background-color`/`box-shadow`
     /// (21 steps of 0.05). Allocated once for the whole document, as in batch mode (`encode_pdf`).
     alpha_gs_ids: Vec<Ref>,
@@ -222,6 +248,8 @@ impl<S: Sink> StreamingPdfWriter<S> {
         // The first document, and the only one unless `begin_document` brings another.
         let document = Rc::new(DocumentSetup {
             settings,
+            unshrunk: settings,
+            scale: output.scale,
             page_rules,
             base_href: links.base_href.clone(),
             fonts: fonts.view(),
@@ -243,6 +271,9 @@ impl<S: Sink> StreamingPdfWriter<S> {
             body_page_ids: Vec::new(),
             document,
             image_ids: HashMap::new(),
+            earlier_images: HashMap::new(),
+            document_images: Vec::new(),
+            image_hasher: RandomState::new(),
             failed_svg_ids: HashMap::new(),
             alpha_gs_ids: alpha_gs_ids.clone(),
             alpha_gs_names,
@@ -344,6 +375,10 @@ impl<S: Sink> StreamingPdfWriter<S> {
     ) {
         self.scope = scope;
         self.document_starts = scope != DestinationScope::FIRST;
+        // The first scope is also that of the cover and the table of contents.
+        if scope != DestinationScope::FIRST {
+            self.earlier_images.extend(self.document_images.drain(..));
+        }
         self.links.anchor_names.clear();
         self.extend_anchor_names(ids);
         self.links.base_href.clone_from(&setup.base_href);
@@ -352,6 +387,42 @@ impl<S: Sink> StreamingPdfWriter<S> {
             tagger.begin_document(roles);
         }
         self.document = setup;
+    }
+
+    /// The `Ref` of the XObject that draws `image`, writing it unless the PDF has it
+    /// already. `None` when it cannot be drawn.
+    fn write_image(&mut self, image: &Rc<PreparedImage>) -> Result<Option<Ref>, S::Error> {
+        let address = Rc::as_ptr(image) as usize;
+        let mut key = None;
+        if !self.image_ids.contains_key(&address) {
+            let new_key = image_key(image, &self.image_hasher);
+            key = Some(new_key);
+            if let Some(&root) = self.earlier_images.get(&new_key) {
+                self.image_ids
+                    .insert(address, ImageIds::written(root, image));
+            }
+        }
+        // An SVG whose `Ref` renumbering failed becomes `None` (and is not drawn).
+        let Some((ids, is_new)) = ids_for_image(
+            &mut self.alloc,
+            &mut self.image_ids,
+            &mut self.failed_svg_ids,
+            image,
+        ) else {
+            return Ok(None);
+        };
+        let root = ids.root;
+        if !is_new {
+            return Ok(Some(root));
+        }
+        // Writing borrows `self` mutably, so the `ids` borrowed from `self.image_ids` are
+        // released here before moving on to `write_objects`.
+        let embedded = embed_image_streaming_chunks(image, ids, self.output.grayscale);
+        for embed in &embedded {
+            self.write_objects(&embed.chunk, &embed.offsets)?;
+        }
+        self.document_images.extend(key.map(|key| (key, root)));
+        Ok(Some(root))
     }
 
     pub(crate) fn shift_deferred_page_numbers(&mut self, offset: usize) -> Option<()> {
@@ -442,7 +513,7 @@ impl<S: Sink> StreamingPdfWriter<S> {
         }
         if numbered && !defer_margins {
             collect_margin_box_usage(
-                &document.settings,
+                &document.unshrunk,
                 fonts,
                 &document.page_rules,
                 page_number,
@@ -477,26 +548,9 @@ impl<S: Sink> StreamingPdfWriter<S> {
         let mut page_image_refs = Vec::with_capacity(used_images.len());
         for image in &used_images {
             // An SVG whose `Ref` renumbering failed becomes `None` (and is not drawn).
-            let Some((ids, is_new)) = ids_for_image(
-                &mut self.alloc,
-                &mut self.image_ids,
-                &mut self.failed_svg_ids,
-                image,
-            ) else {
-                continue;
-            };
-            let root = ids.root;
-            // Writing borrows `self` mutably, so the `ids` borrowed from `self.image_ids` are
-            // released here before moving on to `write_objects`.
-            let embedded = if is_new {
-                embed_image_streaming_chunks(image, ids, self.output.grayscale)
-            } else {
-                Vec::new()
-            };
-            for embed in &embedded {
-                self.write_objects(&embed.chunk, &embed.offsets)?;
+            if let Some(root) = self.write_image(image)? {
+                page_image_refs.push(root);
             }
-            page_image_refs.push(root);
         }
 
         // Collect the elements with `opacity < 1` first and allocate their Refs (the same
@@ -526,7 +580,7 @@ impl<S: Sink> StreamingPdfWriter<S> {
         let mut content = Content::new();
         // The CSS px to PDF pt conversion is done by the page's overall CTM. Every coordinate
         // in the content stream from here on can stay in CSS px.
-        let scale = self.output.scale;
+        let scale = document.scale;
         content.transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
         // A wrapper interposing the colour conversion.
         let mut target = RenderTarget::new(&mut content, self.output.grayscale)
@@ -554,22 +608,26 @@ impl<S: Sink> StreamingPdfWriter<S> {
             );
         }
         // The header, footer and margin boxes are page furniture, not document content.
+        let mut overlay_forms = Vec::with_capacity(overlays.len());
         for overlay in &overlays {
             target.as_artifact(|target| {
-                render_page_overlay(
+                overlay_forms.push(render_page_overlay(
                     target,
                     overlay,
+                    &document.settings,
                     fonts,
                     &text_fonts,
                     &self.alpha_gs_names,
                     &self.image_ids,
-                );
+                    &mut self.alloc,
+                ));
             });
         }
         if numbered {
             target.as_artifact(|target| {
                 render_header_footer_rules(
                     target,
+                    &document.unshrunk,
                     &document.settings,
                     self.output.header_line,
                     self.output.footer_line,
@@ -577,6 +635,7 @@ impl<S: Sink> StreamingPdfWriter<S> {
                 if !defer_margins {
                     render_margin_boxes(
                         target,
+                        &document.unshrunk,
                         &document.settings,
                         fonts,
                         &document.page_rules,
@@ -639,7 +698,7 @@ impl<S: Sink> StreamingPdfWriter<S> {
                 .any(|(existing, ..)| *existing == name)
             {
                 self.destinations
-                    .push((name, page_id, self.output.to_pt(x), self.output.to_pt(y)));
+                    .push((name, page_id, document.to_pt(x), document.to_pt(y)));
             }
         }
         if !self.links.bookmarks.is_empty() {
@@ -660,8 +719,8 @@ impl<S: Sink> StreamingPdfWriter<S> {
                         bookmark,
                         scope: self.scope,
                         page: page_id,
-                        x: self.output.to_pt(x),
-                        y: self.output.to_pt(y),
+                        x: document.to_pt(x),
+                        y: document.to_pt(y),
                     });
                 }
             }
@@ -689,6 +748,7 @@ impl<S: Sink> StreamingPdfWriter<S> {
                 id,
                 area: area.clone(),
                 scope: self.scope,
+                scale: document.scale,
                 struct_parent,
             };
             if waits {
@@ -700,6 +760,7 @@ impl<S: Sink> StreamingPdfWriter<S> {
 
         let form_refs: Vec<Ref> = pending_forms
             .iter()
+            .chain(overlay_forms.iter().flatten())
             .map(|(id, _)| *id)
             .chain(decoration_id)
             .collect();
@@ -710,8 +771,8 @@ impl<S: Sink> StreamingPdfWriter<S> {
             p.media_box(PdfRect::new(
                 0.0,
                 0.0,
-                self.output.to_pt(document.settings.size.width),
-                self.output.to_pt(document.settings.size.height),
+                self.output.to_pt(document.unshrunk.size.width),
+                self.output.to_pt(document.unshrunk.size.height),
             ));
             p.contents(content_id);
             if let Some(tagger) = &self.tagger {
@@ -735,17 +796,47 @@ impl<S: Sink> StreamingPdfWriter<S> {
         }
         self.write_chunk(page_id, &chunk)?;
 
-        // Write out the Form XObjects of the opacity groups for real
-        // (the same policy as batch mode).
-        for (form_ref, bytes) in &pending_forms {
+        self.write_opacity_forms(
+            &pending_forms,
+            &document.settings,
+            &outline_fonts_used,
+            &page_image_refs,
+        )?;
+        for (overlay, forms) in overlays.iter().zip(&overlay_forms) {
+            self.write_opacity_forms(
+                forms,
+                &overlay.settings,
+                &outline_fonts_used,
+                &page_image_refs,
+            )?;
+        }
+
+        Ok(())
+    }
+
+    /// Write out the Form XObjects of the opacity groups for real
+    /// (the same policy as batch mode).
+    ///
+    /// `pending_forms` are those of one document, drawn with `settings`. They list each other in
+    /// their `/Resources`, but not the forms of the other documents of the page: with the body,
+    /// the header and the footer all referring to each other, Ghostscript left text out.
+    fn write_opacity_forms(
+        &mut self,
+        pending_forms: &[(Ref, Vec<u8>)],
+        settings: &PageSettings,
+        outline_fonts_used: &[bool],
+        page_image_refs: &[Ref],
+    ) -> Result<(), S::Error> {
+        let form_refs: Vec<Ref> = pending_forms.iter().map(|(id, _)| *id).collect();
+        for (form_ref, bytes) in pending_forms {
             let mut chunk = Chunk::new();
             {
                 let mut form = chunk.form_xobject(*form_ref, bytes);
                 form.bbox(PdfRect::new(
                     0.0,
                     0.0,
-                    document.settings.size.width,
-                    document.settings.size.height,
+                    settings.size.width,
+                    settings.size.height,
                 ));
                 form.group().transparency().isolated(true).knockout(false);
                 if let Some(key) = self.tagger.as_ref().and_then(|t| t.form_key(*form_ref)) {
@@ -754,8 +845,8 @@ impl<S: Sink> StreamingPdfWriter<S> {
                 write_resources(
                     form.resources(),
                     &self.font_plan,
-                    Some(&outline_fonts_used),
-                    &page_image_refs,
+                    Some(outline_fonts_used),
+                    page_image_refs,
                     &form_refs,
                     &self.alpha_gs_names,
                     &self.alpha_gs_ids,
@@ -771,7 +862,7 @@ impl<S: Sink> StreamingPdfWriter<S> {
     /// The callback runs before every form, including CSS-only forms; an error stops output
     /// before that form is written and propagates unchanged to the caller. It is given the
     /// fonts, with the view of the page's document in use, the page's number, the total and
-    /// the settings of that document, to lay the overlays out with.
+    /// the unshrunk settings of that document, to lay the overlays out with.
     pub(crate) fn write_deferred_decorations<E: From<S::Error>>(
         &mut self,
         fonts: &mut FontCollection,
@@ -791,7 +882,7 @@ impl<S: Sink> StreamingPdfWriter<S> {
                 fonts,
                 decoration.page_number,
                 total,
-                &decoration.document.settings,
+                &decoration.document.unshrunk,
             )?;
             self.write_decoration(fonts, &decoration, total, &overlays)?;
         }
@@ -814,7 +905,7 @@ impl<S: Sink> StreamingPdfWriter<S> {
             link.scope,
             |id| self.has_anchor(link.scope, id),
             self.links.annotation_base_href(),
-            self.output.scale,
+            link.scale,
             link.struct_parent,
         );
         self.write_chunk(link.id, &chunk)
@@ -840,7 +931,7 @@ impl<S: Sink> StreamingPdfWriter<S> {
             ref document,
         } = *decoration;
         collect_margin_box_usage(
-            &document.settings,
+            &document.unshrunk,
             fonts,
             &document.page_rules,
             page_number,
@@ -864,24 +955,9 @@ impl<S: Sink> StreamingPdfWriter<S> {
             .collect();
         let mut image_refs = Vec::new();
         for image in &images {
-            let Some((ids, is_new)) = ids_for_image(
-                &mut self.alloc,
-                &mut self.image_ids,
-                &mut self.failed_svg_ids,
-                image,
-            ) else {
-                continue;
-            };
-            let root = ids.root;
-            let embedded = if is_new {
-                embed_image_streaming_chunks(image, ids, self.output.grayscale)
-            } else {
-                Vec::new()
-            };
-            for embed in &embedded {
-                self.write_objects(&embed.chunk, &embed.offsets)?;
+            if let Some(root) = self.write_image(image)? {
+                image_refs.push(root);
             }
-            image_refs.push(root);
         }
         let mut content = Content::new();
         let mut target = RenderTarget::new(&mut content, self.output.grayscale);
@@ -891,18 +967,23 @@ impl<S: Sink> StreamingPdfWriter<S> {
             plan: &self.font_plan,
             usages: &self.usages,
         };
+        let mut overlay_forms = Vec::with_capacity(overlays.len());
         for overlay in overlays {
-            render_page_overlay(
+            overlay_forms.push(render_page_overlay(
                 &mut target,
                 overlay,
+                &document.settings,
                 fonts,
                 &text_fonts,
                 &self.alpha_gs_names,
                 &self.image_ids,
-            );
+                &mut self.alloc,
+            ));
         }
+        let form_refs: Vec<Ref> = overlay_forms.iter().flatten().map(|(id, _)| *id).collect();
         render_margin_boxes(
             &mut target,
+            &document.unshrunk,
             &document.settings,
             fonts,
             &document.page_rules,
@@ -936,7 +1017,7 @@ impl<S: Sink> StreamingPdfWriter<S> {
                 &self.font_plan,
                 Some(&outline_fonts_used),
                 &image_refs,
-                &[],
+                &form_refs,
                 &self.alpha_gs_names,
                 &self.alpha_gs_ids,
             );
@@ -944,7 +1025,11 @@ impl<S: Sink> StreamingPdfWriter<S> {
         if let Some(compressor) = &mut self.compressor {
             compressor.recycle(bytes);
         }
-        self.write_chunk(id, &chunk)
+        self.write_chunk(id, &chunk)?;
+        for (overlay, forms) in overlays.iter().zip(&overlay_forms) {
+            self.write_opacity_forms(forms, &overlay.settings, &outline_fonts_used, &image_refs)?;
+        }
+        Ok(())
     }
 
     /// Write out every remaining object (font embedding, the page tree, the catalog, the xref
@@ -1192,7 +1277,9 @@ mod tests {
     use crate::fonts::Font;
     use crate::html;
     use crate::layout::{paginate_document, paginate_streaming};
-    use crate::pdf::{Bookmark, DestinationScope, ImagePlane, PlaneColorSpace, PreparedContent};
+    use crate::pdf::{
+        Bookmark, DestinationScope, ImagePlane, PlaneColorSpace, PreparedContent, DEFAULT_SCALE,
+    };
     use crate::sink::MemorySink;
     use crate::style::{compute_styles, parse_stylesheet, user_agent_stylesheet, Stylesheet};
 
@@ -1443,6 +1530,7 @@ mod tests {
             let mut content = Content::new();
             render_margin_boxes(
                 &mut RenderTarget::new(&mut content, false),
+                &settings,
                 &settings,
                 &fonts,
                 &author.page_rules,
@@ -1807,6 +1895,8 @@ mod tests {
                 .collect();
             let setup = Rc::new(DocumentSetup {
                 settings,
+                unshrunk: settings,
+                scale: DEFAULT_SCALE,
                 page_rules: Vec::new(),
                 base_href: None,
                 fonts: fonts.view(),
@@ -1891,6 +1981,8 @@ mod tests {
         let pages = paginate_document(&dom, &styles, &test_fonts(), &settings);
         let setup = Rc::new(DocumentSetup {
             settings,
+            unshrunk: settings,
+            scale: DEFAULT_SCALE,
             page_rules: author.page_rules,
             base_href: None,
             fonts: test_fonts().view(),
@@ -1969,6 +2061,7 @@ mod tests {
         let mut content = Content::new();
         render_margin_boxes(
             &mut RenderTarget::new(&mut content, false),
+            &document.setup.settings,
             &document.setup.settings,
             fonts,
             &document.setup.page_rules,
@@ -2254,6 +2347,8 @@ mod tests {
 
         let setup = Rc::new(DocumentSetup {
             settings,
+            unshrunk: settings,
+            scale: DEFAULT_SCALE,
             page_rules: Vec::new(),
             base_href: None,
             fonts: fonts.view(),
